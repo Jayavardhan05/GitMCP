@@ -70,7 +70,7 @@ async def query_repository_mcp(request: MCPQueryRequest, user_id=Depends(current
             logger.error(f"[Agent] HTTP error during /query/mcp: {real_exc.status_code} - {real_exc.detail}")
             raise real_exc
         logger.error(f"[Agent] Unexpected exception during /query/mcp: {real_exc}", exc_info=True)
-        raise HTTPException(502, f"GitHub MCP query failed: {str(real_exc)}") from None
+        raise HTTPException(502, "GitHub MCP query failed. Please try again.") from None
 
 
 @router.post("/query/rag")
@@ -110,7 +110,7 @@ async def query_repository_rag(request: MCPQueryRequest, user_id=Depends(current
             logger.error(f"[RAG] HTTP error during /query/rag: {real_exc.status_code} - {real_exc.detail}")
             raise real_exc
         logger.error(f"[RAG] Unexpected exception during /query/rag: {real_exc}", exc_info=True)
-        raise HTTPException(502, f"RAG query failed: {str(real_exc)}") from None
+        raise HTTPException(502, "RAG query failed. Please try again.") from None
 
 
 @router.post("/chat")

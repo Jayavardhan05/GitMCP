@@ -58,36 +58,52 @@ def get_user_collections(user_id: str) -> List[Dict[str, str]]:
 def get_repo_clone_path(user_id: str, owner: str, repo: str) -> Path:
     return CLONE_DIR / str(user_id) / f"{owner}_{repo}"
 
+def _redact_token(text: str, token: Optional[str]) -> str:
+    if not text or not token:
+        return text
+    return text.replace(token, "[REDACTED]")
+
+
 def clone_or_update_repo(user_id: str, owner: str, repo: str, token: Optional[str] = None) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo) or repo in {".", ".."}:
+        raise ValueError("Invalid repository owner or name.")
+
     target_path = get_repo_clone_path(user_id, owner, repo)
-    
+    clone_url = f"https://github.com/{owner}/{repo}.git"
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    git_auth_args = []
     if token:
-        clone_url = f"https://x-access-token:{token}@github.com/{owner}/{repo}.git"
-    else:
-        clone_url = f"https://github.com/{owner}/{repo}.git"
-        
+        import base64
+        basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        git_auth_args = ["-c", f"http.extraheader=Authorization: Basic {basic}"]
+
     if target_path.exists() and (target_path / ".git").exists():
         logger.info(f"[RAG] Repo already exists at {target_path}, running git pull...")
         try:
-            subprocess.run(
-                ["git", "pull", "--ff-only"],
+            pull_res = subprocess.run(
+                ["git", *git_auth_args, "pull", "--ff-only"],
                 cwd=str(target_path),
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=60,
                 check=False
             )
-            return target_path
-        except Exception as exc:
-            logger.warning(f"[RAG] Git pull failed: {exc}, re-cloning repo...")
+            if pull_res.returncode == 0:
+                return target_path
+            logger.warning(f"[RAG] Git pull returned {pull_res.returncode}, re-cloning repo...")
             shutil.rmtree(target_path, ignore_errors=True)
-            
+        except Exception as exc:
+            logger.warning(f"[RAG] Git pull failed: {_redact_token(str(exc), token)}, re-cloning repo...")
+            shutil.rmtree(target_path, ignore_errors=True)
+
     logger.info(f"[RAG] Cloning repo {owner}/{repo} into {target_path}...")
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    
+
     try:
-        res = subprocess.run(
-            ["git", "clone", "--depth", "1", clone_url, str(target_path)],
+        subprocess.run(
+            ["git", *git_auth_args, "clone", "--depth", "1", clone_url, str(target_path)],
+            env=env,
             capture_output=True,
             text=True,
             timeout=120,
@@ -96,12 +112,16 @@ def clone_or_update_repo(user_id: str, owner: str, repo: str, token: Optional[st
         logger.info(f"[RAG] Successfully cloned {owner}/{repo}")
         return target_path
     except subprocess.CalledProcessError as exc:
-        err_msg = exc.stderr or exc.stdout or str(exc)
+        err_msg = _redact_token(exc.stderr or exc.stdout or str(exc), token)
         logger.error(f"[RAG] Git clone failed: {err_msg}")
         raise ValueError(f"Failed to clone repository '{owner}/{repo}'. Check repository name and access permissions.") from None
+    except subprocess.TimeoutExpired:
+        logger.error(f"[RAG] Git clone timed out for {owner}/{repo}")
+        shutil.rmtree(target_path, ignore_errors=True)
+        raise ValueError(f"Cloning repository '{owner}/{repo}' timed out.") from None
     except Exception as exc:
-        logger.error(f"[RAG] Unexpected error during clone: {exc}")
-        raise ValueError(f"Repository cloning error: {str(exc)}") from None
+        logger.error(f"[RAG] Unexpected error during clone: {_redact_token(str(exc), token)}")
+        raise ValueError("Repository cloning error.") from None
 
 # Ignored patterns and file extensions
 IGNORED_DIRS = {
@@ -114,41 +134,71 @@ IGNORED_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".pdf", ".zip", ".tar",
     ".gz", ".rar", ".7z", ".exe", ".dll", ".so", ".dylib", ".pyc", ".pyo",
     ".ico", ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".mp3", ".wav", ".avi",
-    ".mov", ".db", ".sqlite", ".sqlite3", ".bin", ".dat", ".lock", ".svg"
+    ".mov", ".db", ".sqlite", ".sqlite3", ".bin", ".dat", ".lock", ".svg",
+    ".pem", ".key", ".p12", ".pfx", ".crt", ".der", ".jks", ".keystore",
 }
+
+SENSITIVE_FILENAMES = {
+    ".env", ".env.local", ".env.production", ".env.development",
+    "id_rsa", "id_ed25519", "id_dsa", "credentials.json", "service-account.json",
+    "secrets.json", "secrets.yaml", "secrets.yml", ".npmrc", ".pypirc", ".netrc",
+}
+
+MAX_REPO_FILES = 2000
+MAX_FILE_BYTES = 512 * 1024  # 512 KB per file
+
+
+def _is_sensitive_file(file_name: str) -> bool:
+    lower = file_name.lower()
+    if lower in SENSITIVE_FILENAMES or lower.startswith(".env"):
+        return True
+    if "secret" in lower or "credential" in lower:
+        if lower.endswith((".json", ".yaml", ".yml", ".toml", ".ini", ".txt")):
+            return True
+    return False
+
 
 def chunk_repository(repo_dir: Path, chunk_size: int = 1200, overlap: int = 200) -> tuple[List[Dict[str, Any]], int]:
     chunks = []
     file_count = 0
-    
+
     for root, dirs, files in os.walk(repo_dir):
         dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".")]
-        
+
         for file_name in files:
+            if file_count >= MAX_REPO_FILES:
+                logger.warning(f"[RAG] Reached max file limit ({MAX_REPO_FILES}), stopping file walk.")
+                return chunks, file_count
+
             ext = Path(file_name).suffix.lower()
-            if ext in IGNORED_EXTENSIONS or file_name.startswith("."):
+            if ext in IGNORED_EXTENSIONS or file_name.startswith(".") or _is_sensitive_file(file_name):
                 continue
-                
+
             full_path = Path(root) / file_name
+            try:
+                if full_path.stat().st_size > MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+
             try:
                 rel_path = full_path.relative_to(repo_dir).as_posix()
             except Exception:
                 rel_path = file_name
-                
+
             try:
-                with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
-                    lines = f.readlines()
+                raw_bytes = full_path.read_bytes()
+                if b"\x00" in raw_bytes[:8192]:
+                    continue  # Skip binary files
+                full_text = raw_bytes.decode("utf-8", errors="ignore")
             except Exception as e:
                 logger.warning(f"[RAG] Skipping unreadable file {rel_path}: {e}")
                 continue
-                
-            if not lines:
-                continue
-                
-            file_count += 1
-            full_text = "".join(lines)
+
             if not full_text.strip():
                 continue
+
+            file_count += 1
                 
             total_chars = len(full_text)
             start_char = 0

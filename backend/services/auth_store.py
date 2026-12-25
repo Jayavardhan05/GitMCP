@@ -26,6 +26,7 @@ def database():
     db = sqlite3.connect(config.AUTH_DB_PATH, timeout=15)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
+    db.execute("PRAGMA journal_mode=WAL")
     try:
         with db:
             yield db
@@ -55,6 +56,9 @@ def initialize():
             verifier TEXT NOT NULL, user_id TEXT, session_hash TEXT,
             expires_at INTEGER NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+        CREATE INDEX IF NOT EXISTS idx_oauth_states_expires_at ON oauth_states(expires_at);
         """)
 
 

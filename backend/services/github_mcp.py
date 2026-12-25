@@ -26,11 +26,15 @@ class RawResult:
 
 
 class RepositoryMCP:
+    MAX_TOOL_CALLS = 25
+    TOOL_TIMEOUT_SECONDS = 30
+
     def __init__(self, session, user_id, owner, repo, token):
         self.session, self.user_id = session, user_id
         self.owner, self.repo = owner, repo
         self._token = token
         self.tools = {}
+        self.call_count = 0
 
     async def discover(self):
         cursor = None
@@ -54,6 +58,11 @@ class RepositoryMCP:
     async def call(self, name, arguments):
         if name not in self.tools:
             return {"error": "Tool is not permitted"}
+        if self.call_count >= self.MAX_TOOL_CALLS:
+            return {"error": "Maximum MCP tool execution limit reached for this request."}
+        if not isinstance(arguments, dict):
+            return {"error": "Tool arguments must be a JSON object."}
+        self.call_count += 1
         if GitHubAPI(self.user_id).token() != self._token:
             raise HTTPException(401, "GitHub connection changed. Retry the request.")
         arguments = dict(arguments)

@@ -1,0 +1,1 @@
+def checkout(): return 'paid'

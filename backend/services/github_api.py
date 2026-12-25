@@ -49,6 +49,14 @@ class GitHubAPI:
         if response.status_code == 401:
             auth_store.disconnect(self.user_id)
             raise HTTPException(401, "GitHub authorization was revoked. Reconnect GitHub.")
+        if response.status_code == 429 or (
+            response.status_code == 403 and response.headers.get("X-RateLimit-Remaining") == "0"
+        ):
+            reset_ts = response.headers.get("X-RateLimit-Reset")
+            detail = "GitHub API rate limit exceeded. Please try again later."
+            if reset_ts:
+                detail = f"GitHub API rate limit exceeded. Resets at {reset_ts}."
+            raise HTTPException(429, detail)
         if response.status_code == 403:
             raise HTTPException(403, "GitHub denied access or rate limited this request. Check scopes and organization approval.")
         if response.status_code == 404:

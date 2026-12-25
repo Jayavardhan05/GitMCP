@@ -110,7 +110,7 @@ async def _try_groq_fallback(contents, config):
                     kwargs["tool_choice"] = "auto"
                 
                 logger.info(f"[Agent] Attempting Groq fallback with key #{idx + 1} and model '{model}'...")
-                res = await gc.chat.completions.create(**kwargs)
+                res = await asyncio.wait_for(gc.chat.completions.create(**kwargs), timeout=45)
                 message = res.choices[0].message
                 return _adapt_groq_response(message)
             except Exception as exc:

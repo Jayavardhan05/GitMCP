@@ -10,6 +10,7 @@ import uvicorn
 
 @asynccontextmanager
 async def lifespan(app):
+    config.validate_startup_config()
     initialize()
     yield
 
@@ -18,11 +19,10 @@ app = FastAPI(title="GiTMCP", description="AI-powered GitHub Repository Intellig
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_origin_regex=r".*",
+    allow_origins=config.ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Token", "Authorization"],
 )
 
 app.include_router(router)
@@ -57,12 +57,76 @@ class PrivateHeadersMiddleware:
                 headers["Cache-Control"] = "no-store"
                 headers["Referrer-Policy"] = "no-referrer"
                 headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = "DENY"
+                headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+                if config.COOKIE_SECURE:
+                    headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
 
 
+class PayloadSizeLimitMiddleware:
+    def __init__(self, app, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        content_length = headers.get(b"content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > self.max_bytes:
+                    from fastapi.responses import JSONResponse
+                    resp = JSONResponse({"detail": "Request payload too large"}, status_code=413)
+                    await resp(scope, receive, send)
+                    return
+            except ValueError:
+                pass
+
+        await self.app(scope, receive, send)
+
+
+class RateLimitMiddleware:
+    def __init__(self, app, max_requests: int, window_seconds: int):
+        self.app = app
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._hits: dict[str, list[float]] = {}
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if not path.startswith(("/query/", "/chat", "/rag/", "/auth/")):
+            await self.app(scope, receive, send)
+            return
+
+        import time as _time
+        client = scope.get("client")
+        ip = client[0] if client else "unknown"
+        now = _time.monotonic()
+        cutoff = now - self.window_seconds
+        timestamps = [t for t in self._hits.get(ip, []) if t > cutoff]
+        if len(timestamps) >= self.max_requests:
+            from fastapi.responses import JSONResponse
+            resp = JSONResponse({"detail": "Rate limit exceeded. Please try again later."}, status_code=429)
+            await resp(scope, receive, send)
+            return
+        timestamps.append(now)
+        self._hits[ip] = timestamps
+        await self.app(scope, receive, send)
+
+
 app.add_middleware(PrivateHeadersMiddleware)
+app.add_middleware(PayloadSizeLimitMiddleware, max_bytes=config.MAX_REQUEST_BODY_BYTES)
+app.add_middleware(RateLimitMiddleware, max_requests=config.RATE_LIMIT_REQUESTS, window_seconds=config.RATE_LIMIT_WINDOW_SECONDS)
 
 
 class OAuthAccessLogFilter(logging.Filter):
@@ -84,6 +148,19 @@ for name in ("mcp", "httpx", "httpcore"):
 @app.get("/")
 def root():
     return {"message": "GiTMCP API is running", "docs": "/docs"}
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready():
+    from services.auth_store import database
+    with database() as db:
+        db.execute("SELECT 1").fetchone()
+    return {"status": "ready"}
 
 
 if __name__ == "__main__":

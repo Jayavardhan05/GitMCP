@@ -1,0 +1,1 @@
+def authenticate_user(): return True
